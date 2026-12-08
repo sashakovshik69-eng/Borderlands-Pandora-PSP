@@ -39,6 +39,7 @@ jobs:
           cat > Makefile <<'EOF'
           TARGET = Pandora
           OBJS = main.o
+          EXTRA_TARGETS = EBOOT.PBP
           BUILD_PRX = 1
           PSP_FW_VERSION = 620
           PSP_EBOOT_TITLE = Borderlands Pandora
