@@ -1,32 +1,11 @@
-name: Build PSP game
-
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Build EBOOT.PBP
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src pspdev/pspdev:latest make
-
-      - name: Upload EBOOT.PBP
-        uses: actions/upload-artifact@v4
-        with:
-          name: dust-frontier
-          path: EBOOT.PBP
 #include <pspkernel.h>
 #include <pspdisplay.h>
 #include <pspctrl.h>
 #include <pspgu.h>
 #include <pspge.h>
+
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 PSP_MODULE_INFO("Dust Frontier", 0, 1, 0);
@@ -37,7 +16,7 @@ PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 #define MAX_ENEMIES 6
 #define MAX_BULLETS 16
 
-#define RGBA(r,g,b,a) \
+#define RGBA(r, g, b, a) \
     ((unsigned int)(r) | ((unsigned int)(g) << 8) | \
     ((unsigned int)(b) << 16) | ((unsigned int)(a) << 24))
 
@@ -58,17 +37,17 @@ typedef struct {
 
 static unsigned int __attribute__((aligned(16))) displayList[262144];
 
-static float playerX = 240.0f;
-static float playerY = 136.0f;
-static float aimX = 1.0f;
-static float aimY = 0.0f;
-static int playerHP = 100;
-static int score = 0;
-static int fireCooldown = 0;
-static int damageCooldown = 0;
-
 static Enemy enemies[MAX_ENEMIES];
 static Bullet bullets[MAX_BULLETS];
+
+static float playerX, playerY;
+static float aimX = 1.0f, aimY = 0.0f;
+
+static int playerHP;
+static int score;
+static int wave;
+static int fireCooldown;
+static int damageCooldown;
 
 static int exitCallback(int arg1, int arg2, void *common) {
     (void)arg1;
@@ -82,15 +61,20 @@ static int callbackThread(SceSize args, void *argp) {
     (void)args;
     (void)argp;
 
-    int cb = sceKernelCreateCallback("Exit Callback", exitCallback, NULL);
-    sceKernelRegisterExitCallback(cb);
-    sceKernelSleepThreadCB();
+    int callbackId = sceKernelCreateCallback(
+        "Exit Callback", exitCallback, NULL
+    );
 
+    if (callbackId >= 0) {
+        sceKernelRegisterExitCallback(callbackId);
+    }
+
+    sceKernelSleepThreadCB();
     return 0;
 }
 
 static void setupCallbacks(void) {
-    int thid = sceKernelCreateThread(
+    int threadId = sceKernelCreateThread(
         "Callback Thread",
         callbackThread,
         0x11,
@@ -99,29 +83,64 @@ static void setupCallbacks(void) {
         NULL
     );
 
-    if (thid >= 0) {
-        sceKernelStartThread(thid, 0, NULL);
+    if (threadId >= 0) {
+        sceKernelStartThread(threadId, 0, NULL);
+    }
+}
+
+static void spawnWave(void) {
+    static const float spawnX[MAX_ENEMIES] = {
+        70.0f, 400.0f, 85.0f, 395.0f, 240.0f, 240.0f
+    };
+    static const float spawnY[MAX_ENEMIES] = {
+        65.0f, 55.0f, 210.0f, 215.0f, 45.0f, 225.0f
+    };
+
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        enemies[i].x = spawnX[i];
+        enemies[i].y = spawnY[i];
+        enemies[i].alive = 1;
     }
 }
 
 static void resetGame(void) {
-    playerX = 240.0f;
-    playerY = 136.0f;
+    playerX = SCREEN_W * 0.5f;
+    playerY = SCREEN_H * 0.5f;
     aimX = 1.0f;
     aimY = 0.0f;
+
     playerHP = 100;
     score = 0;
+    wave = 1;
     fireCooldown = 0;
     damageCooldown = 0;
 
     memset(bullets, 0, sizeof(bullets));
+    spawnWave();
+}
 
-    enemies[0] = (Enemy){  70.0f,  65.0f, 1 };
-    enemies[1] = (Enemy){ 400.0f,  55.0f, 1 };
-    enemies[2] = (Enemy){  85.0f, 210.0f, 1 };
-    enemies[3] = (Enemy){ 395.0f, 215.0f, 1 };
-    enemies[4] = (Enemy){ 240.0f,  45.0f, 1 };
-    enemies[5] = (Enemy){ 240.0f, 225.0f, 1 };
+static void startGraphics(void) {
+    sceGuInit();
+
+    sceGuStart(GU_DIRECT, displayList);
+    sceGuDrawBuffer(GU_PSM_8888, (void *)0x00000000, 512);
+    sceGuDispBuffer(SCREEN_W, SCREEN_H, (void *)0x00088000, 512);
+    sceGuDepthBuffer((void *)0x00110000, 512);
+
+    sceGuOffset(2048 - SCREEN_W / 2, 2048 - SCREEN_H / 2);
+    sceGuViewport(2048, 2048, SCREEN_W, SCREEN_H);
+    sceGuScissor(0, 0, SCREEN_W, SCREEN_H);
+
+    sceGuEnable(GU_SCISSOR_TEST);
+    sceGuDisable(GU_DEPTH_TEST);
+
+    sceGuClearColor(RGBA(20, 24, 28, 255));
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+    sceGuFinish();
+    sceGuSync(0, 0);
+
+    sceDisplayWaitVblankStart();
+    sceGuDisplay(GU_TRUE);
 }
 
 static void drawRect(float x, float y, float w, float h,
@@ -140,29 +159,6 @@ static void drawRect(float x, float y, float w, float h,
     );
 }
 
-static void startGraphics(void) {
-    sceGuInit();
-
-    sceGuStart(GU_DIRECT, displayList);
-    sceGuDrawBuffer(GU_PSM_8888, (void *)0, 512);
-    sceGuDispBuffer(SCREEN_W, SCREEN_H, (void *)0x88000, 512);
-    sceGuDepthBuffer((void *)0x110000, 512);
-
-    sceGuOffset(2048 - SCREEN_W / 2, 2048 - SCREEN_H / 2);
-    sceGuViewport(2048, 2048, SCREEN_W, SCREEN_H);
-    sceGuScissor(0, 0, SCREEN_W, SCREEN_H);
-
-    sceGuEnable(GU_SCISSOR_TEST);
-    sceGuDisable(GU_DEPTH_TEST);
-    sceGuClearColor(RGBA(16, 20, 26, 255));
-    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
-
-    sceGuFinish();
-    sceGuSync(0, 0);
-    sceDisplayWaitVblankStart();
-    sceGuDisplay(GU_TRUE);
-}
-
 static void fireBullet(void) {
     for (int i = 0; i < MAX_BULLETS; i++) {
         if (!bullets[i].active) {
@@ -171,12 +167,79 @@ static void fireBullet(void) {
             bullets[i].vx = aimX * 6.0f;
             bullets[i].vy = aimY * 6.0f;
             bullets[i].active = 1;
-            break;
+            return;
         }
     }
 }
 
-static void updateGame(SceCtrlData *pad) {
+static void updateBullets(void) {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (!bullets[i].active) {
+            continue;
+        }
+
+        bullets[i].x += bullets[i].vx;
+        bullets[i].y += bullets[i].vy;
+
+        if (bullets[i].x < 0.0f || bullets[i].x > SCREEN_W ||
+            bullets[i].y < 0.0f || bullets[i].y > SCREEN_H) {
+            bullets[i].active = 0;
+            continue;
+        }
+
+        for (int j = 0; j < MAX_ENEMIES; j++) {
+            if (!enemies[j].alive) {
+                continue;
+            }
+
+            float dx = bullets[i].x - enemies[j].x;
+            float dy = bullets[i].y - enemies[j].y;
+
+            if (dx * dx + dy * dy < 225.0f) {
+                bullets[i].active = 0;
+                enemies[j].alive = 0;
+                score += 100;
+                break;
+            }
+        }
+    }
+}
+
+static void updateEnemies(void) {
+    int aliveCount = 0;
+
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (!enemies[i].alive) {
+            continue;
+        }
+
+        aliveCount++;
+
+        float dx = playerX - enemies[i].x;
+        float dy = playerY - enemies[i].y;
+        float distance = sqrtf(dx * dx + dy * dy);
+
+        if (distance > 1.0f) {
+            enemies[i].x += (dx / distance) * 0.55f;
+            enemies[i].y += (dy / distance) * 0.55f;
+        }
+
+        if (distance < 20.0f && damageCooldown == 0) {
+            playerHP -= 10;
+            if (playerHP < 0) {
+                playerHP = 0;
+            }
+            damageCooldown = 30;
+        }
+    }
+
+    if (aliveCount == 0) {
+        wave++;
+        spawnWave();
+    }
+}
+
+static void updateGame(const SceCtrlData *pad) {
     if (playerHP <= 0) {
         if (pad->Buttons & PSP_CTRL_START) {
             resetGame();
@@ -184,40 +247,44 @@ static void updateGame(SceCtrlData *pad) {
         return;
     }
 
-    float mx = 0.0f;
-    float my = 0.0f;
+    float moveX = 0.0f;
+    float moveY = 0.0f;
 
-    if (pad->Buttons & PSP_CTRL_LEFT)  mx -= 1.0f;
-    if (pad->Buttons & PSP_CTRL_RIGHT) mx += 1.0f;
-    if (pad->Buttons & PSP_CTRL_UP)    my -= 1.0f;
-    if (pad->Buttons & PSP_CTRL_DOWN)  my += 1.0f;
+    if (pad->Buttons & PSP_CTRL_LEFT)  moveX -= 1.0f;
+    if (pad->Buttons & PSP_CTRL_RIGHT) moveX += 1.0f;
+    if (pad->Buttons & PSP_CTRL_UP)    moveY -= 1.0f;
+    if (pad->Buttons & PSP_CTRL_DOWN)  moveY += 1.0f;
 
-    int ax = (int)pad->Lx - 128;
-    int ay = (int)pad->Ly - 128;
-
-    if (abs(ax) > 35 || abs(ay) > 35) {
-        mx = (float)ax / 127.0f;
-        my = (float)ay / 127.0f;
+    float moveLength = sqrtf(moveX * moveX + moveY * moveY);
+    if (moveLength > 1.0f) {
+        moveX /= moveLength;
+        moveY /= moveLength;
     }
 
-    float length = sqrtf(mx * mx + my * my);
-    if (length > 1.0f) {
-        mx /= length;
-        my /= length;
-    }
-
-    if (mx != 0.0f || my != 0.0f) {
-        playerX += mx * 2.4f;
-        playerY += my * 2.4f;
-
-        aimX = mx;
-        aimY = my;
-    }
+    playerX += moveX * 2.4f;
+    playerY += moveY * 2.4f;
 
     if (playerX < 12.0f) playerX = 12.0f;
     if (playerX > SCREEN_W - 12.0f) playerX = SCREEN_W - 12.0f;
     if (playerY < 24.0f) playerY = 24.0f;
     if (playerY > SCREEN_H - 12.0f) playerY = SCREEN_H - 12.0f;
+
+    int analogX = (int)pad->Lx - 128;
+    int analogY = (int)pad->Ly - 128;
+
+    if (abs(analogX) > 35 || abs(analogY) > 35) {
+        float length = sqrtf(
+            (float)(analogX * analogX + analogY * analogY)
+        );
+
+        if (length > 0.0f) {
+            aimX = (float)analogX / length;
+            aimY = (float)analogY / length;
+        }
+    } else if (moveX != 0.0f || moveY != 0.0f) {
+        aimX = moveX;
+        aimY = moveY;
+    }
 
     if (fireCooldown > 0) fireCooldown--;
     if (damageCooldown > 0) damageCooldown--;
@@ -227,51 +294,8 @@ static void updateGame(SceCtrlData *pad) {
         fireCooldown = 10;
     }
 
-    for (int i = 0; i < MAX_BULLETS; i++) {
-        if (!bullets[i].active) continue;
-
-        bullets[i].x += bullets[i].vx;
-        bullets[i].y += bullets[i].vy;
-
-        if (bullets[i].x < 0 || bullets[i].x > SCREEN_W ||
-            bullets[i].y < 0 || bullets[i].y > SCREEN_H) {
-            bullets[i].active = 0;
-            continue;
-        }
-
-        for (int j = 0; j < MAX_ENEMIES; j++) {
-            if (!enemies[j].alive) continue;
-
-            float dx = bullets[i].x - enemies[j].x;
-            float dy = bullets[i].y - enemies[j].y;
-
-            if (dx * dx + dy * dy < 15.0f * 15.0f) {
-                bullets[i].active = 0;
-                enemies[j].alive = 0;
-                score += 100;
-                break;
-            }
-        }
-    }
-
-    for (int i = 0; i < MAX_ENEMIES; i++) {
-        if (!enemies[i].alive) continue;
-
-        float dx = playerX - enemies[i].x;
-        float dy = playerY - enemies[i].y;
-        float d = sqrtf(dx * dx + dy * dy);
-
-        if (d > 1.0f) {
-            enemies[i].x += (dx / d) * 0.55f;
-            enemies[i].y += (dy / d) * 0.55f;
-        }
-
-        if (d < 20.0f && damageCooldown == 0) {
-            playerHP -= 10;
-            if (playerHP < 0) playerHP = 0;
-            damageCooldown = 30;
-        }
-    }
+    updateBullets();
+    updateEnemies();
 }
 
 static void drawGame(void) {
@@ -279,23 +303,24 @@ static void drawGame(void) {
     sceGuClearColor(RGBA(20, 24, 28, 255));
     sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
 
-    /* Песчаная арена и простая разметка */
     drawRect(0, 0, SCREEN_W, SCREEN_H, RGBA(35, 39, 38, 255));
 
     for (int x = 20; x < SCREEN_W; x += 40) {
         drawRect((float)x, 20, 1, SCREEN_H - 20,
                  RGBA(45, 49, 46, 255));
     }
+
     for (int y = 40; y < SCREEN_H; y += 40) {
         drawRect(0, (float)y, SCREEN_W, 1,
                  RGBA(45, 49, 46, 255));
     }
 
-    /* Полоса здоровья */
-    drawRect(12, 10, 104, 10, RGBA(70, 30, 30, 255));
-    drawRect(14, 12, (float)playerHP, 6, RGBA(70, 210, 95, 255));
+    drawRect(12, 10, 104, 10, RGBA(75, 30, 30, 255));
+    if (playerHP > 0) {
+        drawRect(14, 12, (float)playerHP, 6,
+                 RGBA(70, 210, 95, 255));
+    }
 
-    /* Враги */
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (enemies[i].alive) {
             drawRect(enemies[i].x - 7, enemies[i].y - 7, 14, 14,
@@ -303,7 +328,6 @@ static void drawGame(void) {
         }
     }
 
-    /* Пули */
     for (int i = 0; i < MAX_BULLETS; i++) {
         if (bullets[i].active) {
             drawRect(bullets[i].x - 2, bullets[i].y - 2, 5, 5,
@@ -311,18 +335,17 @@ static void drawGame(void) {
         }
     }
 
-    /* Игрок и направление взгляда */
     unsigned int playerColor = damageCooldown > 0
         ? RGBA(255, 255, 255, 255)
         : RGBA(70, 165, 230, 255);
 
     drawRect(playerX - 8, playerY - 8, 16, 16, playerColor);
-    drawRect(playerX + aimX * 7 - 2, playerY + aimY * 7 - 2, 5, 5,
-             RGBA(245, 235, 190, 255));
+    drawRect(playerX + aimX * 9 - 2, playerY + aimY * 9 - 2,
+             5, 5, RGBA(245, 235, 190, 255));
 
     if (playerHP <= 0) {
-        drawRect(120, 115, 240, 42, RGBA(120, 30, 30, 230));
-        drawRect(135, 128, 210, 8, RGBA(230, 210, 180, 255));
+        drawRect(120, 112, 240, 48, RGBA(120, 30, 30, 230));
+        drawRect(145, 132, 190, 8, RGBA(230, 210, 180, 255));
     }
 
     sceGuFinish();
@@ -333,6 +356,7 @@ static void drawGame(void) {
 
 int main(void) {
     setupCallbacks();
+
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
@@ -361,10 +385,30 @@ CFLAGS = -O2 -G0 -Wall
 CXXFLAGS = $(CFLAGS)
 ASFLAGS = $(CFLAGS)
 
-LIBS = -lpspgu -lpspge -lpspdisplay -lpspctrl -lpspkernel -lm
-
 EXTRA_TARGETS = EBOOT.PBP
 PSP_EBOOT_TITLE = Dust Frontier
 
-PSPSDK=$(shell psp-config --pspsdk-path)
-include $(PSPSDK)/lib/build.mak
+PSPSDK = $(shell psp-config --pspsdk-path)
+include $(PSPSDK)/lib/build.makname: Build PSP game
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build EBOOT.PBP
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src pspdev/pspdev:latest make
+
+      - name: Upload EBOOT.PBP
+        uses: actions/upload-artifact@v4
+        with:
+          name: dust-frontier
+          path: EBOOT.PBP
