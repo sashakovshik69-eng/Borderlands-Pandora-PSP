@@ -1,0 +1,56 @@
+name: Build Pandora PSP
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: pspdev/pspdev:latest
+
+    steps:
+      - name: Get repository
+        uses: actions/checkout@v4
+
+      - name: Create PSP test program
+        run: |
+          cat > main.c <<'EOF'
+          #include <pspkernel.h>
+          #include <pspdebug.h>
+
+          PSP_MODULE_INFO("Pandora", 0, 1, 0);
+          PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
+
+          int main(void) {
+              pspDebugScreenInit();
+              pspDebugScreenSetTextColor(0xFFFFFFFF);
+              pspDebugScreenPrintf("BORDERLANDS: PANDORA\n");
+              pspDebugScreenPrintf("PSP 3008 - BUILD TEST\n");
+              pspDebugScreenPrintf("Pandora desert project\n");
+              sceKernelSleepThread();
+              return 0;
+          }
+          EOF
+
+          cat > Makefile <<'EOF'
+          TARGET = Pandora
+          OBJS = main.o
+          BUILD_PRX = 1
+          PSP_FW_VERSION = 620
+          PSP_EBOOT_TITLE = Borderlands Pandora
+          PSPSDK = $(shell psp-config --pspsdk-path)
+          include $(PSPSDK)/lib/build.mak
+          EOF
+
+      - name: Compile PSP program
+        run: make
+
+      - name: Save EBOOT
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pandora-PSP
+          path: EBOOT.PBP
