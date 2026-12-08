@@ -1,75 +1,347 @@
-name: Build Pandora PSP
+#include <pspkernel.h>
+#include <pspdisplay.h>
+#include <pspctrl.h>
+#include <pspgu.h>
+#include <pspge.h>
+#include <math.h>
+#include <string.h>
 
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
+PSP_MODULE_INFO("Dust Frontier", 0, 1, 0);
+PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    container:
-      image: pspdev/pspdev:latest
+#define SCREEN_W 480
+#define SCREEN_H 272
+#define MAX_ENEMIES 6
+#define MAX_BULLETS 16
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
+#define RGBA(r,g,b,a) \
+    ((unsigned int)(r) | ((unsigned int)(g) << 8) | \
+    ((unsigned int)(b) << 16) | ((unsigned int)(a) << 24))
 
-      - name: Verify PSP development environment
-        run: |
-          echo "PSPDEV: $PSPDEV"
-          echo "PATH: $PATH"
-          psp-gcc --version
-          psp-config --pspsdk-path
+typedef struct {
+    unsigned int color;
+    float x, y, z;
+} Vertex;
 
-      - name: Create PSP test program
-        run: |
-          cat > main.c <<'EOF'
-          #include <pspkernel.h>
-          #include <pspdebug.h>
+typedef struct {
+    float x, y;
+    int alive;
+} Enemy;
 
-          PSP_MODULE_INFO("Pandora", 0, 1, 0);
-          PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
+typedef struct {
+    float x, y, vx, vy;
+    int active;
+} Bullet;
 
-          int main(void) {
-              pspDebugScreenInit();
-              pspDebugScreenSetTextColor(0xFFFFFFFF);
-              pspDebugScreenPrintf("BORDERLANDS: PANDORA\n");
-              pspDebugScreenPrintf("PSP 3008 - BUILD TEST\n");
-              pspDebugScreenPrintf("Pandora desert project\n");
-              sceKernelSleepThread();
-              return 0;
-          }
-          EOF
+static unsigned int __attribute__((aligned(16))) displayList[262144];
 
-          cat > Makefile <<'EOF'
-          TARGET = Pandora
-          OBJS = main.o
-          EXTRA_TARGETS = EBOOT.PBP
-          BUILD_PRX = 1
-          PSP_FW_VERSION = 620
-          PSP_EBOOT_TITLE = Borderlands Pandora
-          PSPSDK = $(shell psp-config --pspsdk-path)
-          include $(PSPSDK)/lib/build.mak
-          EOF
+static float playerX = 240.0f;
+static float playerY = 136.0f;
+static float aimX = 1.0f;
+static float aimY = 0.0f;
+static int playerHP = 100;
+static int score = 0;
+static int fireCooldown = 0;
+static int damageCooldown = 0;
 
-      - name: Compile PSP program
-        run: |
-          make clean || true
-          make
+static Enemy enemies[MAX_ENEMIES];
+static Bullet bullets[MAX_BULLETS];
 
-      - name: Display build output
-        run: ls -la
+static int exitCallback(int arg1, int arg2, void *common) {
+    (void)arg1;
+    (void)arg2;
+    (void)common;
+    sceKernelExitGame();
+    return 0;
+}
 
-      - name: Save EBOOT artifact
-        uses: actions/upload-artifact@v5
-        with:
-          name: Pandora-PSP-$(date +%Y%m%d-%H%M%S)
-          path: |
-            EBOOT.PBP
-            main.o
-            main.c
-            Makefile
-          retention-days: 7
-          
+static int callbackThread(SceSize args, void *argp) {
+    (void)args;
+    (void)argp;
+
+    int cb = sceKernelCreateCallback("Exit Callback", exitCallback, NULL);
+    sceKernelRegisterExitCallback(cb);
+    sceKernelSleepThreadCB();
+
+    return 0;
+}
+
+static void setupCallbacks(void) {
+    int thid = sceKernelCreateThread(
+        "Callback Thread",
+        callbackThread,
+        0x11,
+        0xFA0,
+        0,
+        NULL
+    );
+
+    if (thid >= 0) {
+        sceKernelStartThread(thid, 0, NULL);
+    }
+}
+
+static void resetGame(void) {
+    playerX = 240.0f;
+    playerY = 136.0f;
+    aimX = 1.0f;
+    aimY = 0.0f;
+    playerHP = 100;
+    score = 0;
+    fireCooldown = 0;
+    damageCooldown = 0;
+
+    memset(bullets, 0, sizeof(bullets));
+
+    enemies[0] = (Enemy){  70.0f,  65.0f, 1 };
+    enemies[1] = (Enemy){ 400.0f,  55.0f, 1 };
+    enemies[2] = (Enemy){  85.0f, 210.0f, 1 };
+    enemies[3] = (Enemy){ 395.0f, 215.0f, 1 };
+    enemies[4] = (Enemy){ 240.0f,  45.0f, 1 };
+    enemies[5] = (Enemy){ 240.0f, 225.0f, 1 };
+}
+
+static void drawRect(float x, float y, float w, float h,
+                     unsigned int color) {
+    Vertex *v = (Vertex *)sceGuGetMemory(sizeof(Vertex) * 4);
+
+    v[0] = (Vertex){ color, x,     y,     0.0f };
+    v[1] = (Vertex){ color, x + w, y,     0.0f };
+    v[2] = (Vertex){ color, x + w, y + h, 0.0f };
+    v[3] = (Vertex){ color, x,     y + h, 0.0f };
+
+    sceGuDrawArray(
+        GU_TRIANGLE_FAN,
+        GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
+        4, 0, v
+    );
+}
+
+static void startGraphics(void) {
+    sceGuInit();
+
+    sceGuStart(GU_DIRECT, displayList);
+    sceGuDrawBuffer(GU_PSM_8888, (void *)0, 512);
+    sceGuDispBuffer(SCREEN_W, SCREEN_H, (void *)0x88000, 512);
+    sceGuDepthBuffer((void *)0x110000, 512);
+
+    sceGuOffset(2048 - SCREEN_W / 2, 2048 - SCREEN_H / 2);
+    sceGuViewport(2048, 2048, SCREEN_W, SCREEN_H);
+    sceGuScissor(0, 0, SCREEN_W, SCREEN_H);
+
+    sceGuEnable(GU_SCISSOR_TEST);
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuClearColor(RGBA(16, 20, 26, 255));
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+
+    sceGuFinish();
+    sceGuSync(0, 0);
+    sceDisplayWaitVblankStart();
+    sceGuDisplay(GU_TRUE);
+}
+
+static void fireBullet(void) {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (!bullets[i].active) {
+            bullets[i].x = playerX;
+            bullets[i].y = playerY;
+            bullets[i].vx = aimX * 6.0f;
+            bullets[i].vy = aimY * 6.0f;
+            bullets[i].active = 1;
+            break;
+        }
+    }
+}
+
+static void updateGame(SceCtrlData *pad) {
+    if (playerHP <= 0) {
+        if (pad->Buttons & PSP_CTRL_START) {
+            resetGame();
+        }
+        return;
+    }
+
+    float mx = 0.0f;
+    float my = 0.0f;
+
+    if (pad->Buttons & PSP_CTRL_LEFT)  mx -= 1.0f;
+    if (pad->Buttons & PSP_CTRL_RIGHT) mx += 1.0f;
+    if (pad->Buttons & PSP_CTRL_UP)    my -= 1.0f;
+    if (pad->Buttons & PSP_CTRL_DOWN)  my += 1.0f;
+
+    int ax = (int)pad->Lx - 128;
+    int ay = (int)pad->Ly - 128;
+
+    if (abs(ax) > 35 || abs(ay) > 35) {
+        mx = (float)ax / 127.0f;
+        my = (float)ay / 127.0f;
+    }
+
+    float length = sqrtf(mx * mx + my * my);
+    if (length > 1.0f) {
+        mx /= length;
+        my /= length;
+    }
+
+    if (mx != 0.0f || my != 0.0f) {
+        playerX += mx * 2.4f;
+        playerY += my * 2.4f;
+
+        aimX = mx;
+        aimY = my;
+    }
+
+    if (playerX < 12.0f) playerX = 12.0f;
+    if (playerX > SCREEN_W - 12.0f) playerX = SCREEN_W - 12.0f;
+    if (playerY < 24.0f) playerY = 24.0f;
+    if (playerY > SCREEN_H - 12.0f) playerY = SCREEN_H - 12.0f;
+
+    if (fireCooldown > 0) fireCooldown--;
+    if (damageCooldown > 0) damageCooldown--;
+
+    if ((pad->Buttons & PSP_CTRL_CROSS) && fireCooldown == 0) {
+        fireBullet();
+        fireCooldown = 10;
+    }
+
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (!bullets[i].active) continue;
+
+        bullets[i].x += bullets[i].vx;
+        bullets[i].y += bullets[i].vy;
+
+        if (bullets[i].x < 0 || bullets[i].x > SCREEN_W ||
+            bullets[i].y < 0 || bullets[i].y > SCREEN_H) {
+            bullets[i].active = 0;
+            continue;
+        }
+
+        for (int j = 0; j < MAX_ENEMIES; j++) {
+            if (!enemies[j].alive) continue;
+
+            float dx = bullets[i].x - enemies[j].x;
+            float dy = bullets[i].y - enemies[j].y;
+
+            if (dx * dx + dy * dy < 15.0f * 15.0f) {
+                bullets[i].active = 0;
+                enemies[j].alive = 0;
+                score += 100;
+                break;
+            }
+        }
+    }
+
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (!enemies[i].alive) continue;
+
+        float dx = playerX - enemies[i].x;
+        float dy = playerY - enemies[i].y;
+        float d = sqrtf(dx * dx + dy * dy);
+
+        if (d > 1.0f) {
+            enemies[i].x += (dx / d) * 0.55f;
+            enemies[i].y += (dy / d) * 0.55f;
+        }
+
+        if (d < 20.0f && damageCooldown == 0) {
+            playerHP -= 10;
+            if (playerHP < 0) playerHP = 0;
+            damageCooldown = 30;
+        }
+    }
+}
+
+static void drawGame(void) {
+    sceGuStart(GU_DIRECT, displayList);
+    sceGuClearColor(RGBA(20, 24, 28, 255));
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+
+    /* Песчаная арена и простая разметка */
+    drawRect(0, 0, SCREEN_W, SCREEN_H, RGBA(35, 39, 38, 255));
+
+    for (int x = 20; x < SCREEN_W; x += 40) {
+        drawRect((float)x, 20, 1, SCREEN_H - 20,
+                 RGBA(45, 49, 46, 255));
+    }
+    for (int y = 40; y < SCREEN_H; y += 40) {
+        drawRect(0, (float)y, SCREEN_W, 1,
+                 RGBA(45, 49, 46, 255));
+    }
+
+    /* Полоса здоровья */
+    drawRect(12, 10, 104, 10, RGBA(70, 30, 30, 255));
+    drawRect(14, 12, (float)playerHP, 6, RGBA(70, 210, 95, 255));
+
+    /* Враги */
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (enemies[i].alive) {
+            drawRect(enemies[i].x - 7, enemies[i].y - 7, 14, 14,
+                     RGBA(210, 75, 55, 255));
+        }
+    }
+
+    /* Пули */
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (bullets[i].active) {
+            drawRect(bullets[i].x - 2, bullets[i].y - 2, 5, 5,
+                     RGBA(255, 220, 95, 255));
+        }
+    }
+
+    /* Игрок и направление взгляда */
+    unsigned int playerColor = damageCooldown > 0
+        ? RGBA(255, 255, 255, 255)
+        : RGBA(70, 165, 230, 255);
+
+    drawRect(playerX - 8, playerY - 8, 16, 16, playerColor);
+    drawRect(playerX + aimX * 7 - 2, playerY + aimY * 7 - 2, 5, 5,
+             RGBA(245, 235, 190, 255));
+
+    if (playerHP <= 0) {
+        drawRect(120, 115, 240, 42, RGBA(120, 30, 30, 230));
+        drawRect(135, 128, 210, 8, RGBA(230, 210, 180, 255));
+    }
+
+    sceGuFinish();
+    sceGuSync(0, 0);
+    sceDisplayWaitVblankStart();
+    sceGuSwapBuffers();
+}
+
+int main(void) {
+    setupCallbacks();
+    sceCtrlSetSamplingCycle(0);
+    sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
+
+    startGraphics();
+    resetGame();
+
+    while (1) {
+        SceCtrlData pad;
+        sceCtrlPeekBufferPositive(&pad, 1);
+
+        if (pad.Buttons & PSP_CTRL_HOME) {
+            break;
+        }
+
+        updateGame(&pad);
+        drawGame();
+    }
+
+    sceGuTerm();
+    sceKernelExitGame();
+    return 0;
+}TARGET = dust_frontier
+OBJS = main.o
+
+CFLAGS = -O2 -G0 -Wall
+CXXFLAGS = $(CFLAGS)
+ASFLAGS = $(CFLAGS)
+
+LIBS = -lpspgu -lpspge -lpspdisplay -lpspctrl -lpspkernel -lm
+
+EXTRA_TARGETS = EBOOT.PBP
+PSP_EBOOT_TITLE = Dust Frontier
+
+PSPSDK=$(shell psp-config --pspsdk-path)
+include $(PSPSDK)/lib/build.mak
