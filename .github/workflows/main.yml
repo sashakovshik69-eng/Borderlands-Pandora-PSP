@@ -378,37 +378,3 @@ int main(void) {
     sceGuTerm();
     sceKernelExitGame();
     return 0;
-}TARGET = dust_frontier
-OBJS = main.o
-
-CFLAGS = -O2 -G0 -Wall
-CXXFLAGS = $(CFLAGS)
-ASFLAGS = $(CFLAGS)
-
-EXTRA_TARGETS = EBOOT.PBP
-PSP_EBOOT_TITLE = Dust Frontier
-
-PSPSDK = $(shell psp-config --pspsdk-path)
-include $(PSPSDK)/lib/build.makname: Build PSP game
-
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Build EBOOT.PBP
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src pspdev/pspdev:latest make
-
-      - name: Upload EBOOT.PBP
-        uses: actions/upload-artifact@v4
-        with:
-          name: dust-frontier
-          path: EBOOT.PBP
